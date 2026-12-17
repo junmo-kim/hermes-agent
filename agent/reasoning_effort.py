@@ -347,21 +347,48 @@ def declared_route_efforts(
     return declared if not declared or "none" in declared else ("none", *declared)
 
 
+def endpoint_advertised_efforts(model: Optional[str], base_url: Optional[str]) -> tuple[str, ...]:
+    """Levels the endpoint's own ``/v1/models`` publishes for *model* (``reasoning.supported_efforts``,
+    OpenRouter shape): a self-hosted gateway that names its templates' vocabulary is the authority for
+    the wire it accepts, so an advertised list clamps requests and narrows the menus exactly like a
+    user declaration — minus the auto-``none`` (the endpoint decides whether Thinking off exists).
+    Built-in provider hosts answer nothing here: their aggregator catalogs under-report the levels a
+    route serves, so those rows keep their own machinery. Cache-only read — a cold cache answers ``()``
+    and warms in the background; absent, unreachable or malformed publication falls through to the
+    generic vocabulary."""
+    url = str(base_url or "").strip()
+    model_id = str(model or "").strip()
+    if not url or not model_id:
+        return ()
+    try:
+        from agent.model_metadata import _is_known_provider_base_url
+        from agent.model_metadata_reasoning import peek_endpoint_reasoning_efforts
+
+        if _is_known_provider_base_url(url):
+            return ()
+        advertised = peek_endpoint_reasoning_efforts(url, model_id)
+    except Exception:  # a clamp or a menu must never break on an endpoint read
+        logging.getLogger(__name__).debug("endpoint advertised efforts lookup failed for %s", model_id, exc_info=True)
+        return ()
+    return _normalize_declared_efforts(advertised)
+
+
 def explicit_route_efforts(
     provider: Optional[str], model: Optional[str], base_url: Optional[str] = None,
     config: Optional[dict[str, Any]] = None,
 ) -> tuple[str, ...]:
     """The levels a route's model EXPLICITLY declares: the user's per-model ``reasoning_efforts``,
-    else the managed local catalog's chat-template list; ``()`` when neither names any (the route
-    then takes the generic vocabulary). The entry clamp and the Desktop/``/reasoning`` level menus
-    read this one answer, so a menu never offers a level the wire would remap."""
+    else the managed local catalog's chat-template list, else what the endpoint's own ``/v1/models``
+    advertises; ``()`` when none of them names any (the route then takes the generic vocabulary).
+    The entry clamp and the Desktop/``/reasoning`` level menus read this one answer, so a menu never
+    offers a level the wire would remap."""
     declared = declared_route_efforts(provider, model, base_url, config)
     if declared:
         return declared
     from hermes_cli.local_runtime.capabilities import managed_reasoning_efforts
     local = managed_reasoning_efforts(provider or "", base_url or "", model or "")
     # llama-server turns thinking off for ``none`` itself, so a chat template never sees that level.
-    return ("none", *local) if local else ()
+    return ("none", *local) if local else endpoint_advertised_efforts(model, base_url)
 
 
 def offered_effort_levels(
@@ -369,7 +396,10 @@ def offered_effort_levels(
     api_mode: Optional[str] = None,
 ) -> tuple[str, ...]:
     """Levels ``/reasoning`` offers for the route: ``none`` plus the model's explicitly declared
-    levels (:func:`explicit_route_efforts`), else ``none`` plus the full ladder."""
+    levels (:func:`explicit_route_efforts`), else ``none`` plus the full ladder. A declaration or
+    managed catalog always carries ``none`` (the server handles the disable before the template
+    sees a level); an endpoint's own advertised list offers Thinking off only when it publishes
+    ``none``."""
     from hermes_constants import VALID_REASONING_EFFORTS
     try:
         explicit = explicit_route_efforts(provider, model, base_url)
@@ -378,7 +408,8 @@ def offered_effort_levels(
         explicit = ()
     from hermes_cli.reasoning_persistent import filter_persistent
     levels = (lv for lv in VALID_REASONING_EFFORTS if not explicit or lv in explicit)
-    return ("none", *filter_persistent(levels, provider, model, base_url, api_mode))
+    offered = filter_persistent(levels, provider, model, base_url, api_mode)
+    return ("none", *offered) if not explicit or "none" in explicit else offered
 
 
 def route_supported_efforts(
@@ -550,9 +581,25 @@ def clamp_reasoning_config(
 
 def clamp_chat_reasoning(reasoning_config: Optional[dict], model: Optional[str], base_url: Optional[str]) -> Optional[dict]:
     """``reasoning_config`` as an OpenAI-compatible chat request to ``base_url`` may carry it for
-    ``model``: the entry clamp of the main transport and of auxiliary calls."""
-    return clamp_reasoning_config(reasoning_config, chat_endpoint_efforts(model, base_url),
-                                  route_effort_overrides("custom", model, base_url))
+    ``model``: the entry clamp of the main transport and of auxiliary calls. Two publication
+    corrections on top of the shared clamp, both this chat-completions wire's: a disable on a
+    route whose vocabulary publishes no ``none`` becomes the weakest published level — the floor
+    an enabled ask clamps to — and a graded ask on a none-only vocabulary goes out as ``none``
+    (``clamp_effort`` passes a graded ask through a none-only set verbatim, and such a route
+    speaks only the disable). The Responses transport keeps its own disable semantics there: it
+    omits the reasoning field and warns once (#75227), because its disable branch is shared with
+    ladders (Grok and friends) that predate the publication."""
+    levels = chat_endpoint_efforts(model, base_url)
+    clamped = clamp_reasoning_config(reasoning_config, levels, route_effort_overrides("custom", model, base_url))
+    if not isinstance(clamped, dict):
+        return clamped
+    if clamped.get("enabled") is False:
+        if levels and "none" not in levels:
+            return {**clamped, "enabled": True, "effort": clamp_effort("none", levels)}
+        return clamped
+    if levels == ("none",) and requested_effort(clamped) not in (None, "none"):
+        return {**clamped, "effort": "none"}
+    return clamped
 
 
 def thinking_toggle_extras(

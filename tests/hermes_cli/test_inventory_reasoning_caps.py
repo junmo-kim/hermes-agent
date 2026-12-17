@@ -184,6 +184,38 @@ def test_declared_model_levels_reach_the_picker_from_the_clamp_resolver(monkeypa
     assert "reasoning_efforts" not in caps["Other-Model"]
 
 
+def test_endpoint_published_levels_reach_the_picker_from_the_clamp_resolver(monkeypatch):
+    """A gateway that publishes its templates' vocabulary in its own ``/v1/models``
+    (``reasoning.supported_efforts``) gets the same picker contract as a user declaration: the
+    payload carries exactly the levels the entry clamp accepts, and nothing for the models the
+    endpoint leaves silent."""
+    from agent import model_metadata as mm
+    from agent import model_metadata_auth as auth
+    from agent import model_metadata_reasoning as mer
+
+    monkeypatch.setattr(models_mod, "model_supports_fast_mode", lambda model: False)
+    base_url = "http://127.0.0.1:8098/v1"
+    normalized = mm._normalize_base_url(base_url)
+    mm._remember_endpoint_models(
+        mm.probe_memo_key(normalized, mm.probe_api_key("", normalized)),
+        {"Published-Model": {"name": "Published-Model", "reasoning_efforts": ["low", "high", "max"]},
+         "Silent-Model": {"name": "Silent-Model"}})
+    try:
+        rows = [{"slug": "gateway", "api_url": base_url, "models": ["Published-Model", "Silent-Model"]}]
+        inv._apply_capabilities(rows)
+    finally:
+        mm._endpoint_model_metadata_cache.clear()
+        mm._endpoint_model_metadata_cache_time.clear()
+        mer._endpoint_reasoning_disk_checked.clear()
+        mer._endpoint_reasoning_warming.clear()
+        mer._resolved_slots.clear()
+        auth._resolved.clear()
+
+    caps = rows[0]["capabilities"]
+    assert caps["Published-Model"]["reasoning_efforts"] == ["low", "high", "max"]
+    assert "reasoning_efforts" not in caps["Silent-Model"]
+
+
 def test_moa_presets_offer_no_effort_or_speed_controls():
     """MoA presets read effort from their own slots, never the session dial: the picker must not
     put an effort badge or speed toggle on them now that they list as a normal provider group."""
