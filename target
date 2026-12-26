@@ -1,3 +1,3 @@
-branch=main
-sha=fa0f875fe45618a224f0d054f6bc36d11fd7a989
-tests=
+branch=feat/sdk-chat-toolsets
+sha=a2685a8f324f17b793e545b1ca8896f896506160
+tests=tests/hermes_cli/test_sdk_platform_contracts.py tests/gateway/test_platform_adapter_spi.py tests/gateway/test_webhook_route_toolsets.py tests/gateway/test_background_command.py
