@@ -1,0 +1,130 @@
+# Tests a branch of this fork on GitHub-hosted runners before a PR is opened.
+# Lives only on the orphan branch `prepr`. `run.sh <branch>` writes `target` and pushes, which starts it.
+name: prepr
+run-name: prepr ${{ github.event.head_commit.message }}
+
+on:
+  push:
+    branches: [prepr]
+
+permissions:
+  contents: read
+
+env:
+  OPENROUTER_API_KEY: ""
+  OPENAI_API_KEY: ""
+  NOUS_API_KEY: ""
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.t.outputs.sha }}
+      tests: ${{ steps.t.outputs.tests }}
+      slices: ${{ steps.t.outputs.slices }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: t
+        run: |
+          set -euo pipefail
+          sha=$(sed -n 's/^sha=//p' target)
+          tests=$(sed -n 's/^tests=//p' target)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$tests" =~ ^[A-Za-z0-9_./\ -]*$ ]]
+          if [ -n "$tests" ]; then slices='[1]'; else slices='[1,2,3,4,5,6,7,8,9,10,11,12]'; fi
+          { echo "sha=$sha"; echo "tests=$tests"; echo "slices=$slices"; } >> "$GITHUB_OUTPUT"
+          { echo '```'; cat target; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  check:
+    name: just check
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      # origin/main is NousResearch main here, so the diff base does not depend on how old the fork's main is.
+      - name: Fetch the commit and the upstream main
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git
+          git fetch -q --no-tags --filter=blob:none upstream main:refs/remotes/origin/main
+          git fetch -q --no-tags --filter=blob:none origin "$SHA"
+          base=$(git merge-base origin/main "$SHA")
+          git checkout -q --detach "$base"
+          git checkout -q --detach "$SHA"
+          { echo "Base \`$base\`, $(git diff --name-only "$base" "$SHA" | wc -l) changed files,"
+            echo "$(git rev-list --count "$SHA"..origin/main) commits behind NousResearch main."; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-pm
+        with:
+          prune-python-cache: true
+      - name: Install the pinned ruff and ty
+        uses: ./.github/actions/retry
+        with:
+          command: python -m scripts.ci.python_packages "$(python -m scripts.code_health --print-pins)" "$(python scripts/ci/lint_baseline.py ty-pin)"
+      - run: just check
+
+  test:
+    name: test ${{ matrix.slice }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ${{ fromJSON(needs.plan.outputs.slices) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      # From here on the same steps and versions as upstream tests.yml, job `test`.
+      - name: Install ripgrep
+        run: |
+          set -euo pipefail
+          v=15.1.0
+          t=ripgrep-$v-x86_64-unknown-linux-musl
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 3 --retry-all-errors -o rg.tgz "https://github.com/BurntSushi/ripgrep/releases/download/$v/$t.tar.gz"
+          echo "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599  rg.tgz" | sha256sum -c -
+          tar -xzf rg.tgz
+          sudo mv "$t/rg" /usr/local/bin/rg
+      - uses: ./.github/actions/setup-pm
+        with:
+          packages: pnpm
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
+          test-environment: 'true'
+          prune-python-cache: true
+      - name: Run tests
+        env:
+          TESTS: ${{ needs.plan.outputs.tests }}
+          SLICE: ${{ matrix.slice }}/${{ strategy.job-total }}
+          HERMES_TEST_FORKSERVER: "1"
+          HERMES_TEST_POOLED: "1"
+          HERMES_TEST_WORKERS: "6"
+          HERMES_TEST_FILE_TIMEOUT: "900"
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/test.log"
+          if [ -n "$TESTS" ]; then
+            read -ra paths <<< "$TESTS"
+            just test "${paths[@]}" 2>&1 | tee "$log"
+          else
+            HERMES_TEST_SLICE=$SLICE just test-all 2>&1 | tee "$log"
+          fi
+      - name: Summary
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/test.log"
+          [ -f "$log" ] || exit 0
+          { echo '```'; grep -E '^(=== |FAILED |ERROR )' "$log" | cut -c1-300 | sort -u | head -200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: log-${{ matrix.slice }}
+          path: ${{ runner.temp }}/test.log
+          retention-days: 14
+          if-no-files-found: ignore
